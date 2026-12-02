@@ -106,10 +106,29 @@ def stats_logging_loop(state: BridgeState) -> None:
         state.stats['last_stats_log'] = time.time()
 
 
+def _counters_reset(ds: dict[str, Any], prev: dict[str, Any]) -> bool:
+    """True if the device rebooted since prev: a cumulative counter or the uptime went down."""
+    if not prev:
+        return False
+    for key in ('tx_air_secs', 'rx_air_secs', 'recv_errors', 'uptime_secs'):
+        if key in ds and key in prev and ds[key] < prev[key]:
+            return True
+    return False
+
+
 def _log_device_stats(state: BridgeState, time_elapsed: float) -> None:
     """Format and log device statistics."""
     ds = state.stats['device']
     parts: list[str] = []
+
+    # Detect a device reboot (counters restart at 0) so we never emit negative deltas
+    prev = state.stats.get('device_prev', {})
+    reset = _counters_reset(ds, prev)
+    interval_known = True
+    if reset:
+        # New cumulative values cover only the time since boot; usable if that fits in the interval
+        interval_known = ds.get('uptime_secs', 0) <= max(time_elapsed, 300)
+        prev = {}
 
     if 'noise_floor' in ds:
         parts.append(f"Noise: {ds['noise_floor']}dB")
@@ -120,8 +139,9 @@ def _log_device_stats(state: BridgeState, time_elapsed: float) -> None:
         rx_secs_total = ds['rx_air_secs']
         uptime_secs = ds['uptime_secs']
 
-        prev = state.stats.get('device_prev', {})
-        if prev and 'tx_air_secs' in prev and 'rx_air_secs' in prev and 'uptime_secs' in prev:
+        if not interval_known:
+            parts.append("Air (5m): Tx n/a, Rx n/a")
+        elif prev and 'tx_air_secs' in prev and 'rx_air_secs' in prev and 'uptime_secs' in prev:
             tx_delta = tx_secs_total - prev['tx_air_secs']
             rx_delta = rx_secs_total - prev['rx_air_secs']
             uptime_delta = uptime_secs - prev['uptime_secs']
@@ -132,6 +152,14 @@ def _log_device_stats(state: BridgeState, time_elapsed: float) -> None:
                 parts.append(f"Air (5m): Tx {tx_delta:.1f}s ({tx_util:.2f}%), Rx {rx_delta:.1f}s ({rx_util:.2f}%)")
             else:
                 parts.append(f"Air (5m): Tx {tx_delta:.1f}s, Rx {rx_delta:.1f}s")
+        elif reset:
+            uptime_delta = uptime_secs
+            if uptime_delta > 0:
+                tx_util = (tx_secs_total / uptime_delta) * 100
+                rx_util = (rx_secs_total / uptime_delta) * 100
+                parts.append(f"Air (5m): Tx {tx_secs_total:.1f}s ({tx_util:.2f}%), Rx {rx_secs_total:.1f}s ({rx_util:.2f}%)")
+            else:
+                parts.append(f"Air (5m): Tx {tx_secs_total:.1f}s, Rx {rx_secs_total:.1f}s")
         else:
             parts.append(f"Air (5m): Tx {tx_secs_total}s, Rx {rx_secs_total}s")
     elif 'tx_air_secs' in ds and 'rx_air_secs' in ds:
@@ -159,11 +187,13 @@ def _log_device_stats(state: BridgeState, time_elapsed: float) -> None:
         parts.append(f"Queue: {ds['queue_len']}")
 
     if 'recv_errors' in ds:
-        prev = state.stats.get('device_prev', {})
-        prev_errors = prev.get('recv_errors', 0) if prev else 0
-        errors_delta = ds['recv_errors'] - prev_errors
-        errors_per_min = (errors_delta / time_elapsed) * 60 if time_elapsed > 0 else 0
-        parts.append(f"Err/min (5m): {errors_per_min:.1f}")
+        if not interval_known:
+            parts.append("Err/min (5m): n/a")
+        else:
+            prev_errors = prev.get('recv_errors', 0) if prev else 0
+            errors_delta = ds['recv_errors'] - prev_errors
+            errors_per_min = (errors_delta / time_elapsed) * 60 if time_elapsed > 0 else 0
+            parts.append(f"Err/min (5m): {errors_per_min:.1f}")
 
     if parts:
         logger.info(f"[DEVICE] {' | '.join(parts)}")
