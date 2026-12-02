@@ -39,19 +39,44 @@ fn bluez_error_category(kind: &bluer::ErrorKind) -> &'static str {
     }
 }
 
-async fn wait_for_send_mtu<F>(mut read_mtu: F, timeout: std::time::Duration) -> io::Result<usize>
+async fn wait_until_connected<T, F>(mut read: F, timeout: std::time::Duration) -> io::Result<T>
 where
-    F: FnMut() -> io::Result<usize>,
+    F: FnMut() -> io::Result<T>,
 {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match read_mtu() {
-            Ok(mtu) => return Ok(mtu),
+        match read() {
+            Ok(value) => return Ok(value),
             Err(error) if error.kind() == io::ErrorKind::NotConnected && tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+async fn wait_for_send_mtu<F>(read_mtu: F, timeout: std::time::Duration) -> io::Result<usize>
+where
+    F: FnMut() -> io::Result<usize>,
+{
+    wait_until_connected(read_mtu, timeout).await
+}
+
+/// Polls `read` until `accept` approves the value or `timeout` elapses.
+/// Returns the last value read and the time waited; a read error is returned immediately.
+async fn wait_for_security<T, F, A>(mut read: F, accept: A, interval: std::time::Duration, timeout: std::time::Duration) -> io::Result<(T, std::time::Duration)>
+where
+    F: FnMut() -> io::Result<T>,
+    A: Fn(&T) -> bool,
+{
+    let start = tokio::time::Instant::now();
+    loop {
+        let value = read()?;
+        let waited = start.elapsed();
+        if accept(&value) || waited >= timeout {
+            return Ok((value, waited));
+        }
+        tokio::time::sleep(interval.min(timeout - waited)).await;
     }
 }
 
@@ -328,15 +353,19 @@ pub async fn open_channel(peer: bluer::Address, peer_type: bluer::AddressType, p
         }
     };
     eprintln!("CoC stage=coc_connected");
-    let remote = match channel.peer_addr() {
-        Ok(remote) => remote,
-        Err(error) => { eprintln!("CoC stage=peer_address_check_failed kind={:?} errno={:?}", error.kind(), error.raw_os_error()); return Err(error); }
-    };
-    eprintln!("CoC stage=peer_address_observed");
-    let link_security = match channel.as_ref().security() {
-        Ok(security) => security,
+    // connect() can return before LE encryption completes; wait for High before anything else.
+    let (link_security, waited) = match wait_for_security(
+        || channel.as_ref().security(),
+        |security| security_ok(*security),
+        std::time::Duration::from_millis(50),
+        std::time::Duration::from_secs(5),
+    ).await {
+        Ok(result) => result,
         Err(error) => { eprintln!("CoC stage=security_check_failed kind={:?} errno={:?}", error.kind(), error.raw_os_error()); return Err(error); }
     };
+    if waited >= std::time::Duration::from_millis(1) {
+        eprintln!("CoC stage=security_wait waited_ms={}", waited.as_millis());
+    }
     let security_matches = security_ok(link_security);
     if link_security.key_size == 0 {
         eprintln!("CoC stage=security_verified level={:?} key_size=UNKNOWN match={}",
@@ -348,6 +377,11 @@ pub async fn open_channel(peer: bluer::Address, peer_type: bluer::AddressType, p
     if !security_matches {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "CoC link did not meet High authenticated-encryption policy"));
     }
+    let remote = match wait_until_connected(|| channel.peer_addr(), std::time::Duration::from_secs(3)).await {
+        Ok(remote) => remote,
+        Err(error) => { eprintln!("CoC stage=peer_address_check_failed kind={:?} errno={:?}", error.kind(), error.raw_os_error()); return Err(error); }
+    };
+    eprintln!("CoC stage=peer_address_observed");
     let send_mtu = match wait_for_send_mtu(|| channel.send_mtu().map_err(io::Error::from), std::time::Duration::from_secs(3)).await {
         Ok(mtu) => mtu,
         Err(error) => { eprintln!("CoC stage=send_mtu_check_failed kind={:?} errno={:?}", error.kind(), error.raw_os_error()); return Err(error); }
@@ -539,6 +573,41 @@ mod tests {
         assert_eq!(wait_for_send_mtu(|| values.pop_front().unwrap(), std::time::Duration::from_millis(200)).await.unwrap(), 558);
 
         let error = wait_for_send_mtu(|| Err(io::Error::from(io::ErrorKind::PermissionDenied)), std::time::Duration::from_secs(1)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn security_wait_returns_immediately_when_already_high() {
+        let (value, waited) = wait_for_security(|| Ok(3), |v| *v == 3, std::time::Duration::from_millis(50), std::time::Duration::from_secs(1)).await.unwrap();
+        assert_eq!(value, 3);
+        assert!(waited < std::time::Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn security_wait_polls_until_high() {
+        let mut calls = 0;
+        let (value, waited) = wait_for_security(
+            || { calls += 1; Ok(if calls >= 4 { 3 } else { 2 }) },
+            |v| *v == 3,
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(2),
+        ).await.unwrap();
+        assert_eq!(value, 3);
+        assert_eq!(calls, 4);
+        assert!(waited >= std::time::Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn security_wait_gives_up_within_bound() {
+        let started = std::time::Instant::now();
+        let (value, _) = wait_for_security(|| Ok(2), |v| *v == 3, std::time::Duration::from_millis(10), std::time::Duration::from_millis(100)).await.unwrap();
+        assert_eq!(value, 2);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn security_wait_propagates_read_error() {
+        let error = wait_for_security(|| Err::<u8, _>(io::Error::from(io::ErrorKind::PermissionDenied)), |_| true, std::time::Duration::from_millis(10), std::time::Duration::from_secs(1)).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
