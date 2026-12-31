@@ -89,6 +89,7 @@ class BridgeState:
         )
         self.remote_serial_nonce_ttl: int = remote_cfg.get('nonce_ttl', 120)
         self.remote_serial_nonces: dict[str, int] = {}
+        self.remote_serial_nonce_lock = threading.Lock()
         self.remote_serial_command_timeout: int = remote_cfg.get('command_timeout', 10)
 
         # Statistics tracking

@@ -89,7 +89,8 @@ def handle_serial_command(state: BridgeState, jwt_token: str, broker_idx: int) -
     nonce = payload.get('nonce', '')
     exp = payload.get('exp')
 
-    if not companion_pubkey or not command or not target or not nonce:
+    # exp is required: replay protection only covers commands that expire
+    if not companion_pubkey or not command or not target or not nonce or not isinstance(exp, (int, float)):
         logger.warning("[SERIAL] Missing required fields in command JWT")
         return
 
@@ -106,16 +107,10 @@ def handle_serial_command(state: BridgeState, jwt_token: str, broker_idx: int) -
 
     # Check expiry against our system clock
     current_time = int(time.time())
-    if exp and current_time > exp:
+    if not current_time <= exp:
         logger.warning(f"[SERIAL] Command JWT expired (exp={exp}, now={current_time})")
         publish_serial_response(state, command, nonce, False, "Command expired", broker_idx)
         return
-
-    # Check nonce for replay protection
-    cleanup_old_nonces(state)
-    if nonce in state.remote_serial_nonces:
-        logger.warning(f"[SERIAL] Duplicate nonce detected (replay attack?): {nonce[:16]}...")
-        return  # Silently drop replays
 
     # Verify JWT signature
     try:
@@ -126,8 +121,15 @@ def handle_serial_command(state: BridgeState, jwt_token: str, broker_idx: int) -
         publish_serial_response(state, command, nonce, False, "Invalid signature", broker_idx)
         return
 
-    # Record nonce to prevent replay
-    state.remote_serial_nonces[nonce] = current_time
+    # Replay protection. Each broker delivers its own copy of a command on its own thread, so checking the nonce and
+    # recording it must be one atomic step. The nonce is kept until nonce_ttl after the command has expired: a later
+    # copy is either still known here or rejected as expired above, even if the local clock is behind the sender's.
+    with state.remote_serial_nonce_lock:
+        cleanup_old_nonces(state)
+        if nonce in state.remote_serial_nonces:
+            logger.debug(f"[SERIAL] Command already handled (another broker's copy, or a replay): {nonce[:16]}...")
+            return
+        state.remote_serial_nonces[nonce] = max(current_time, exp)
 
     # Check if command is disallowed
     allowed, matched_rule = is_command_allowed(state, command)

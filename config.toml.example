@@ -63,7 +63,7 @@ enabled = false
 # Companion public keys authorized to send commands (64 hex chars each)
 allowed_companions = []
 
-# Nonce TTL in seconds - how long to track nonces for replay protection
+# Nonce TTL in seconds - how long to track nonces after the command has expired, for replay protection
 nonce_ttl = 120
 
 # Command timeout in seconds - how long to wait for serial response

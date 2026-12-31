@@ -1,6 +1,7 @@
 """Tests for remote serial command handling."""
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -122,6 +123,71 @@ class TestHandleSerialCommand:
         token = _make_command_token(state.auth)
         handle_serial_command(state, token, broker_idx=0)
         assert len(state.device.commands_executed) == 0
+
+    def test_copies_from_two_brokers_run_once(self):
+        """Copies handled concurrently on two broker threads execute the command once."""
+        for i in range(30):
+            state = _make_remote_state()
+            both_checked = threading.Barrier(2, timeout=0.2)
+            verify = state.auth.verify_token
+
+            def slow_verify(*args, _verify=verify, _barrier=both_checked):
+                result = _verify(*args)
+                try:
+                    _barrier.wait()  # hold both threads here until each has verified its copy
+                except threading.BrokenBarrierError:
+                    pass
+                return result
+
+            state.auth.verify_token = slow_verify
+            token = _make_command_token(state.auth, command="advert", nonce=f"copy_{i}_nonce")
+            threads = [threading.Thread(target=handle_serial_command, args=(state, token, 0)) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert state.device.commands_executed == ["advert"]
+
+    @pytest.mark.parametrize("clock_behind", [0, 60, 600])
+    def test_late_copies_never_run(self, monkeypatch, clock_behind):
+        """A copy is ignored however late it arrives, even if the local clock is behind the sender's."""
+        now = 1_800_000_000
+        monkeypatch.setattr(time, "time", lambda: now)
+        state = _make_remote_state()
+        expires = now + clock_behind + 30
+        token = state.auth.create_token("CC" * 32, "DD" * 64, publicKey="CC" * 32, command="advert",
+                                        target="AA" * 32, nonce="late_copy_nonce", exp=expires)
+        ttl = state.remote_serial_nonce_ttl
+        start = now
+        for later in sorted({0, 1, 29, 30, 31, ttl - 1, ttl, ttl + 1, 600, *range(expires - start - 2, expires - start + ttl + 3)}):
+            now = start + later
+            handle_serial_command(state, token, broker_idx=0)
+            assert state.device.commands_executed == ["advert"], f"executed again after {later} s"
+
+    def test_drops_nonce_after_command_expired(self, monkeypatch):
+        now = 1_800_000_000
+        monkeypatch.setattr(time, "time", lambda: now)
+        state = _make_remote_state()
+        handle_serial_command(state, _make_command_token(state.auth, nonce="first_nonce"), broker_idx=0)
+        now += 60 + state.remote_serial_nonce_ttl + 1
+        handle_serial_command(state, _make_command_token(state.auth, nonce="second_nonce"), broker_idx=0)
+        assert list(state.remote_serial_nonces) == ["second_nonce"]
+
+    @pytest.mark.parametrize("exp", [None, "soon", float("nan")])
+    def test_rejects_command_without_a_usable_expiry(self, exp):
+        """A command that never expires could be replayed once its nonce is dropped."""
+        state = _make_remote_state()
+        token = state.auth.create_token("CC" * 32, "DD" * 64, publicKey="CC" * 32, command="advert",
+                                        target="AA" * 32, nonce="no_expiry_nonce", exp=exp)
+        handle_serial_command(state, token, broker_idx=0)
+        assert state.device.commands_executed == []
+
+    def test_same_command_sent_twice_runs_twice(self):
+        """Commands are identified by nonce, not by text."""
+        state = _make_remote_state()
+        for nonce in ("first_nonce", "second_nonce"):
+            handle_serial_command(state, _make_command_token(state.auth, command="advert", nonce=nonce), broker_idx=0)
+        assert state.device.commands_executed == ["advert", "advert"]
 
     def test_rejects_disallowed_command(self):
         state = _make_remote_state()
